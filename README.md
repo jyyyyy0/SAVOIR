@@ -1,4 +1,4 @@
-# SOTOPIA-RL Data Generation Pipeline
+SAVOIR Data Generation Pipeline
 
 Data generation pipeline for utterance-level reward attribution in social dialogue, using KernelSHAP-based credit assignment. This repository contains the scripts used to produce training data for the reward model described in our ACL 2026 paper.
 

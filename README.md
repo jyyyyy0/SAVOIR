@@ -1,6 +1,6 @@
 # SAVOIR
 
-**Learning Social Savoir-Faire via Shapley-based Reward Attribution** · ACL 2026
+**Learning Social Savoir-Faire via Shapley-based Reward Attribution** · Findings of ACL 2026
 
 This repository covers utterance-level attribution, supervised policy initialization, scalar reward modeling, GRPO and SOTOPIA evaluation. The only example dialogues are [two fictional studio bookings](examples/synthetic.jsonl). The research episodes, 7,500 paper annotations, trained adapters, Redis database and API credentials are excluded.
 

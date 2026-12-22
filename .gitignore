@@ -4,3 +4,16 @@ __pycache__/
 *.egg-info/
 venv/
 
+.venv*/
+.env*
+data/
+outputs/
+runs/
+checkpoints*/
+logs/
+wandb/
+*.log
+*.pt
+*.safetensors
+*.jsonl
+!examples/synthetic.jsonl

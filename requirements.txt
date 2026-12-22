@@ -1,0 +1,5 @@
+numpy==2.2.6
+requests>=2.32.3,<3
+scipy==1.15.3
+scikit-learn==1.7.2
+tqdm>=4.66.5

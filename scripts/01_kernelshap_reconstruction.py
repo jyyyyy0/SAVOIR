@@ -193,10 +193,10 @@ class KernelSHAPSampler:
 
         return final_subsets
 
-class KernelSHAPHistoryReconstructor:
+class KernelSHAPHistoryReconstructor(KernelSHAPSampler):
     """Reconstruct dialogue history using KernelSHAP sampling."""
 
-    def __init__(self, max_samples: int = 100, random_seed: int = 42, reconstruction_mode: str = 'shapley'):
+    def __init__(self, max_samples: int = 100, random_seed: int = 42, reconstruction_mode: str = 'shapley', variant: str = 'prefix'):
         """
         Args:
             max_samples: max number of KernelSHAP samples
@@ -206,6 +206,8 @@ class KernelSHAPHistoryReconstructor:
         self.max_samples = max_samples
         self.random_seed = random_seed
         self.reconstruction_mode = reconstruction_mode
+        self.variant = variant
+        random.seed(self.random_seed)
         np.random.seed(self.random_seed)
 
     def calculate_shapley_weight(self, subset_size: int, n_features: int) -> float:
@@ -213,6 +215,9 @@ class KernelSHAPHistoryReconstructor:
         if subset_size == 0 or subset_size == n_features:
             return float('inf')
 
+        # Keep the original prefix recipe available for prior experiments.
+        if self.variant == "coalition":
+            return super().calculate_shapley_weight(subset_size, n_features)
         comb = math.comb(n_features - 1, subset_size)
         weight = (n_features - 1) / (comb * subset_size * (n_features - subset_size))
         return weight
@@ -368,7 +373,8 @@ class KernelSHAPHistoryReconstructor:
                 agent_names=episode.agent_names,
                 total_target_messages=n,
                 subset_key=subset_key,
-                sampling_weight=weight,
+                # Keep boundary rows valid in strict JSON and sklearn.
+                sampling_weight=weight if math.isfinite(weight) else 1e10,
                 subset_type=subset_type
             )
 
@@ -383,7 +389,7 @@ class KernelSHAPHistoryReconstructor:
         Logic:
         1. Find the latest turn among all selected messages.
         2. Include all original dialogue before that turn as history.
-        This ensures H(S) doesn't contain any messages from S.
+        Earlier selected turns may also be in this prefix.
         """
         if not subset_indices:
             return ""
@@ -414,6 +420,17 @@ class KernelSHAPHistoryReconstructor:
                             reconstructed_history.append(f"{speaker}: {content}")
 
         return "\n".join(reconstructed_history)
+
+def coalition_history(episode: Episode, subset: ReconstructedSubset) -> str:
+    """Retain each selected turn and the immediately following partner reply."""
+    selected = {message["global_turn_index"] for message in subset.target_messages}
+    lines = []
+    for index, message in enumerate(episode.messages):
+        reply = index - 1 in selected and message.speaker != subset.target_agent_id
+        if index in selected or reply:
+            lines.append(f"{message.speaker}: {message.content}")
+    return "\n".join(lines)
+
 
 def load_episode_from_jsonl(json_line: str) -> Episode:
     """Load an Episode from a JSONL line."""
@@ -475,7 +492,7 @@ def process_jsonl_with_kernelshap(input_file: str, output_file: str,
                                 target_agent_pattern: Optional[str] = None,
                                 max_samples: int = 100,
                                 random_seed: int = 42,
-                                reconstruction_mode: str = 'shapley') -> None:
+                                reconstruction_mode: str = 'shapley', variant: str = 'prefix') -> None:
     """
     Batch-process a JSONL file using KernelSHAP sampling.
 
@@ -490,7 +507,7 @@ def process_jsonl_with_kernelshap(input_file: str, output_file: str,
     reconstructor = KernelSHAPHistoryReconstructor(
         max_samples=max_samples,
         random_seed=random_seed,
-        reconstruction_mode=reconstruction_mode
+        reconstruction_mode=reconstruction_mode, variant=variant
     )
 
     total_subsets = 0
@@ -509,7 +526,6 @@ def process_jsonl_with_kernelshap(input_file: str, output_file: str,
                 total_episodes += 1
 
                 episode = load_episode_from_jsonl(line)
-                total_episodes += 1
 
                 # Determine target agents
                 target_agent_ids = [name for name in episode.agent_names if not target_agent_pattern or re.search(target_agent_pattern, name)]
@@ -526,7 +542,12 @@ def process_jsonl_with_kernelshap(input_file: str, output_file: str,
                     if reconstructed_subsets:
                         total_subsets += len(reconstructed_subsets)
                         for subset_data in reconstructed_subsets:
-                            outfile.write(json.dumps(subset_data.to_dict()) + '\n')
+                            row = subset_data.to_dict()
+                            row["variant"] = variant
+                            if variant == "coalition":
+                                # Keep the pre-action prefix for RM training separate from H(S).
+                                row["simulation_history"] = coalition_history(episode, subset_data)
+                            outfile.write(json.dumps(row, allow_nan=False) + '\n')
 
             except json.JSONDecodeError:
                 logger.error(f"JSON decode failed on line {line_num}. Skipping.")
@@ -575,6 +596,8 @@ Examples:
     parser.add_argument("--max-samples", type=int, default=100, help="Max sampled subsets per contributor")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--mode", type=str, default="shapley", choices=['shapley', 'reward_model'], help="Reconstruction mode: 'shapley' for Shapley values, 'reward_model' for reward model data")
+    parser.add_argument("--variant", choices=["prefix", "coalition"], default="prefix",
+                        help="Original prefix recipe or selected utterances with immediate replies and symmetric kernel")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -585,7 +608,7 @@ Examples:
         target_agent_pattern=args.agent,
         max_samples=args.max_samples,
         random_seed=args.seed,
-        reconstruction_mode=args.mode
+        reconstruction_mode=args.mode, variant=args.variant
     )
 
 if __name__ == "__main__":

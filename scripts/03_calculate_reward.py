@@ -67,8 +67,9 @@ def normalize_total_messages(raw):
     except (TypeError, ValueError):
         return None
 
-def calculate_all_rewards_robustly(input_file: str, output_file: str):
+def calculate_all_rewards_robustly(input_file: str, output_file: str, include_utility: bool = False):
     """Read scored simulations, compute per-message Shapley rewards, and append to output."""
+    metrics = METRIC_PATHS + (["utility.score"] if include_utility else [])
     # 1. Read and group all simulation results
     grouped_simulations = defaultdict(list)
     logger.info(f"Reading and grouping simulation data from {input_file}...")
@@ -80,7 +81,7 @@ def calculate_all_rewards_robustly(input_file: str, output_file: str):
 
                 # Unified field extraction (root first, fallback to _simulation_info)
                 episode_id = data.get('episode_id') or info.get('episode_id')
-                target_agent_id_raw = data.get('target_agent_id') or info.get('target_agent_id')
+                target_agent_id_raw = data.get('target_agent_id') or info.get('target_agent_id') or info.get('target_agent_name')
                 if episode_id is None or target_agent_id_raw is None:
                     continue
                 target_agent_id = str(target_agent_id_raw)
@@ -104,6 +105,15 @@ def calculate_all_rewards_robustly(input_file: str, output_file: str):
                 if not scores_source:
                     continue
 
+                if include_utility:
+                    if not all(m in scores_source for m in METRIC_PATHS):
+                        raise ValueError("Weighted utility needs goal, relationship and knowledge")
+                    scores_source["utility.score"] = (
+                        0.5 * float(scores_source["goal.score"])
+                        + 0.3 * float(scores_source["relationship.score"])
+                        + 0.2 * float(scores_source["knowledge.score"])
+                    )
+
                 subset_key = data.get('subset_key') or info.get('subset_key')
                 sampling_weight = data.get('sampling_weight') or info.get('sampling_weight')
                 total_messages = (data.get('total_target_messages') or info.get('total_target_messages') or
@@ -119,6 +129,8 @@ def calculate_all_rewards_robustly(input_file: str, output_file: str):
             except json.JSONDecodeError:
                 continue
             except Exception as e:
+                if include_utility:
+                    raise
                 logger.debug(f"Failed to parse line: {e}")
 
     logger.info(f"Found {len(grouped_simulations)} independent SHAP experiments.")
@@ -144,7 +156,7 @@ def calculate_all_rewards_robustly(input_file: str, output_file: str):
                 "rewards_by_metric": {}
             }
 
-            for metric_path in METRIC_PATHS:
+            for metric_path in metrics:
                 aggregated_scores = {}
                 for rec in records:
                     if metric_path in rec['scores']:
@@ -203,6 +215,8 @@ def calculate_all_rewards_robustly(input_file: str, output_file: str):
                     weight_val = subset_data.get('weight')
                     if weight_val is None:
                         weight_val = 1.0
+                    elif weight_val == float("inf"):
+                        weight_val = 1e10
                     w_rows.append(weight_val)
 
                 if not X_rows:
@@ -262,11 +276,13 @@ def main():
         help="Logging level (default: INFO)."
     )
 
+    parser.add_argument("--include-utility", action="store_true",
+                        help="Also fit weighted trajectory utility (goal 0.5, relationship 0.3, knowledge 0.2)")
     args = parser.parse_args()
 
     logging.getLogger().setLevel(args.log_level.upper())
 
-    calculate_all_rewards_robustly(args.input_file, args.output_file)
+    calculate_all_rewards_robustly(args.input_file, args.output_file, args.include_utility)
 
 if __name__ == "__main__":
     main()

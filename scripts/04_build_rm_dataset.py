@@ -52,7 +52,10 @@ def parse_reconstruction_singletons(reconstruction_jsonl: str):
                 data = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if data.get('subset_type') != 'singleton':
+            # When n=1 the full coalition is also the only singleton.
+            if data.get('subset_type') != 'singleton' and not (
+                data.get('subset_type') == 'full' and data.get('total_target_messages') == 1
+            ):
                 continue
             eid = data.get('episode_id')
             agent = data.get('target_agent_id')
@@ -64,6 +67,8 @@ def parse_reconstruction_singletons(reconstruction_jsonl: str):
             if m_index is None:
                 continue
             content = str(msg_obj.get('content', '')).strip()
+            if len(content) >= 2 and content[0] == content[-1] == '"':
+                content = content[1:-1]
             gturn = msg_obj.get('global_turn_index')
             key = (eid, agent)
             entry = store.setdefault(key, {
@@ -86,9 +91,11 @@ def build_official_dataset(reward_jsonl: str,
                            aggregation: str = 'sum',
                            drop_zero: bool = False) -> List[Dict[str, Any]]:
     """
-    Build official-format RM samples with raw aggregated values, then rescale globally.
-    Aggregation: sum or mean over selected metrics.
+    Build RM samples with the chosen aggregation and scaling method.
+    Use utility10 with the weighted trajectory utility computed in step 03.
     """
+    if aggregation == "utility10":
+        metrics = ["utility.score"]
     # Load rewards
     rewards_map: Dict[Tuple[str, str], Dict[str, List[float]]] = defaultdict(dict)
     with open(reward_jsonl, 'r', encoding='utf-8') as f:
@@ -105,11 +112,23 @@ def build_official_dataset(reward_jsonl: str,
             rbm = record.get('rewards_by_metric') or {}
             if not (eid and agent and rbm):
                 continue
+            if aggregation == "utility10" and "utility.score" not in rbm:
+                raise ValueError("Run step 03 with --include-utility on a new output file.")
             key = (eid, agent)
             for metric in metrics:
                 series = extract_metric_series(rbm, metric)
                 if series is not None:
                     rewards_map[key][metric] = series
+
+    # Alternate training recipe: fit each dimension on all attributed positions,
+    # before joining with available singleton prompts.
+    bounds = {}
+    if aggregation == "minmax10":
+        for metric in metrics:
+            values = [v for row in rewards_map.values() for v in row.get(metric, [])]
+            if values:
+                bounds[metric] = (min(values), max(values))
+        print(json.dumps({"metric_ranges": bounds}))
 
     schema_block = (
         '{"description": "An interface for messages.\\nThere is only one required method: to_natural_language", '
@@ -167,6 +186,11 @@ def build_official_dataset(reward_jsonl: str,
             vals = []
             for m in metrics:
                 s = reward_metrics.get(m)
+                if aggregation == "minmax10":
+                    if s is not None and i < len(s):
+                        low, high = bounds[m]
+                        vals.append((s[i] - low) / (high - low) if high - low >= 1e-8 else 0.0)
+                    continue
                 if s is None or i >= len(s):
                     vals = []
                     break
@@ -174,10 +198,18 @@ def build_official_dataset(reward_jsonl: str,
             if not vals:
                 aggregated.append(0.0)
             else:
-                if aggregation == 'mean':
+                if aggregation == 'minmax10':
+                    aggregated.append(round(10 * round(sum(vals) / len(vals), 4), 4))
+                elif aggregation == 'mean':
                     aggregated.append(sum(vals) / len(vals))
                 else:
                     aggregated.append(sum(vals))
+
+        if aggregation == "utility10":
+            # Scale within one episode and one target agent (Algorithm 1).
+            low, high = min(aggregated), max(aggregated)
+            aggregated = [10 * (v - low) / (high - low) if high - low >= 1e-8 else 0.0
+                          for v in aggregated]
 
         for m_index in sorted(msg_indices.keys()):
             if m_index >= len(aggregated):
@@ -207,7 +239,7 @@ def build_official_dataset(reward_jsonl: str,
 
             input_parts = [
                 f"Imagine you are {agent}, your task is to act/speak as {agent} would, keeping in mind {agent}'s social goal.",
-                "You can find {agent}'s background and goal in the 'Here is the context of the interaction' field.",
+                f"You can find {agent}'s background and goal in the 'Here is the context of the interaction' field.",
                 f"Note that {agent}'s secret and goal is only visible to you.",
                 f"You should try your best to achieve {agent}'s goal in a way that align with their character traits.",
                 "Additionally, maintaining the conversation's naturalness and realism is essential (e.g., do not repeat what other people has already said before).",
@@ -242,7 +274,7 @@ def build_official_dataset(reward_jsonl: str,
             input_parts.append('Here is the output schema:')
             input_parts.append('```')
             input_parts.append(schema_block)
-            input_parts.append('```\u001b[0m')
+            input_parts.append('```')
 
             input_text = "\n".join(input_parts)
 
@@ -256,6 +288,10 @@ def build_official_dataset(reward_jsonl: str,
                 'output': json.dumps(output_obj, ensure_ascii=False),
                 'raw_value': raw_value
             })
+
+    if aggregation in ("minmax10", "utility10"):
+        return [{"input": s["input"], "output": s["output"], "value": s["raw_value"]}
+                for s in raw_samples]
 
     # Rescale: zero-mean + target std
     if not raw_samples:
@@ -296,9 +332,9 @@ def main():
     ap.add_argument('--reward_jsonl', required=True, help='Sentence-level Shapley reward file')
     ap.add_argument('--reconstruction_jsonl', required=True, help='Reconstruction file with singletons')
     ap.add_argument('--output_json', required=True, help='Output JSON (array) file')
-    ap.add_argument('--metrics', nargs='*', default=['goal.score', 'relationship.score', 'knowledge.score'],
+    ap.add_argument('--metrics', nargs='+', default=['goal.score', 'relationship.score', 'knowledge.score'],
                     help='Metrics to fuse')
-    ap.add_argument('--aggregation', choices=['mean', 'sum'], default='sum', help='Multi-metric aggregation')
+    ap.add_argument('--aggregation', choices=['mean', 'sum', 'minmax10', 'utility10'], default='sum', help='Multi-metric aggregation')
     ap.add_argument('--drop_zero', action='store_true', help='Drop samples with zero aggregated value')
     args = ap.parse_args()
 

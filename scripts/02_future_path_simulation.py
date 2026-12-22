@@ -17,6 +17,7 @@ from typing import List, Dict, Any, Optional
 # --- LLM API config (use env vars, do not hardcode credentials) ---
 LLM_API_URL = os.environ.get("LLM_API_URL", "")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v3.1")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def call_llm_api(messages: List[Dict[str, str]], log_prefix: str = "") -> str:
         "Content-Type": "application/json",
     }
     payload = {
-        "model": "deepseek-v3.1",
+        "model": LLM_MODEL,
         "messages": messages,
         "max_tokens": 150,
         "temperature": 1.3,
@@ -221,7 +222,7 @@ def process_reconstructed_histories(input_file: str, output_file: str, num_simul
                     logger.warning(f"Skipping malformed JSON on line {line_num}")
                     continue
 
-                initial_history = data.get('reconstructed_history', '')
+                initial_history = data.get('simulation_history', data.get('reconstructed_history', ''))
                 agent_names = data.get('agent_names', [])
                 if not agent_names:
                     logger.warning(f"Skipping line {line_num} due to missing 'agent_names'.")
@@ -258,12 +259,16 @@ def process_reconstructed_histories(input_file: str, output_file: str, num_simul
                         "scenario": data.get('scenario', ''),
                         "agent_ids": agent_names,
                         "social_goals": data.get('social_goals', {}),
-                        "agents": {name: {"personality": data.get('agents_background', {}).get(name, ""), "model_name": "gpt-4-turbo"} for name in agent_names},
+                        "agents": {name: {"personality": data.get('agents_background', {}).get(name, ""), "model_name": LLM_MODEL} for name in agent_names},
                         "raw_messages": final_raw_messages,
                         "_simulation_info": {
                             "episode_id": data.get('episode_id', 'N/A'),
+                            "variant": data.get("variant", "prefix"),
                             "subset_key": data.get('subset_key', 'N/A'),
-                            "target_agent_name": data.get('target_agent_name', ''),
+                            "target_agent_name": data.get('target_agent_id') or data.get('target_agent_name'),
+                            "target_agent_id": data.get('target_agent_id') or data.get('target_agent_name'),
+                            "total_target_messages": data.get('total_target_messages'),
+                            "sampling_weight": data.get('sampling_weight'),
                             "simulation_run_index": i + 1,
                             "termination_reason": rollout_output['termination_reason'],
                         }
@@ -273,10 +278,9 @@ def process_reconstructed_histories(input_file: str, output_file: str, num_simul
 
                 outfile.flush()
 
-    except FileNotFoundError:
-        logger.error(f"Error: Input file not found at {input_file}")
-    except Exception as e:
-        logger.error(f"An unexpected error occurred: {e}", exc_info=True)
+    except OSError:
+        logger.exception("Could not read or write simulation files")
+        raise
 
 
 def main():
@@ -288,7 +292,9 @@ def main():
 
     args = parser.parse_args()
 
-    logger.info(f"Starting simulations with LLM API: {LLM_API_URL}")
+    if not LLM_API_URL or not LLM_API_KEY:
+        parser.error("Set LLM_API_URL and LLM_API_KEY before running online simulations.")
+    logger.info("Starting simulations with %s", LLM_MODEL)
     logger.info(f"Reading from: {args.input_file}, Writing to: {args.output_file}")
 
     process_reconstructed_histories(args.input_file, args.output_file, args.num_simulations, args.max_turns)
